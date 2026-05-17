@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Braid Slicer POC</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <aside class="panel">
+        <div class="brand">
+          <span class="eyebrow">Free-carrier braiding lab</span>
+          <h1>Braid Slicer</h1>
+          <p>Slice an STL, preview braid coverage, and inspect the machine assumptions behind a branch-capable carrier path.</p>
+        </div>
+
+        <section class="control-group">
+          <h2>Geometry</h2>
+          <label class="file-drop" for="stlInput">
+            <input id="stlInput" type="file" accept=".stl" />
+            <span>Drop or choose STL</span>
+            <small>Binary or ASCII STL, sliced along Z</small>
+          </label>
+          <div class="button-grid">
+            <button id="sampleBtn" type="button">Sample mandrel</button>
+            <button id="branchSampleBtn" type="button">Branch test</button>
+            <button id="handSampleBtn" type="button">Hand model</button>
+          </div>
+          <label>
+            Section handling
+            <select id="sectionMode">
+              <option value="largest">Largest island</option>
+              <option value="envelope">Outer envelope</option>
+              <option value="branches">Continuous arm to branches</option>
+            </select>
+          </label>
+          <div class="machine-assumption">
+            <strong>Machine assumption</strong>
+            <span>All carriers stay on one machine plane; the part feed brings each active braid contour to that plane.</span>
+          </div>
+          <div class="stat-grid">
+            <span>Sections</span><strong id="sectionCount">0</strong>
+            <span>Max islands</span><strong id="islandCount">0</strong>
+            <span>Branches</span><strong id="branchCount">0</strong>
+            <span>Length</span><strong id="partLength">0 mm</strong>
+            <span>Radius</span><strong id="avgRadius">0 mm</strong>
+          </div>
+          <div id="branchSummary" class="branch-summary"></div>
+        </section>
+
+        <section class="control-group">
+          <h2>Braid</h2>
+          <label>
+            Pattern
+            <select id="pattern">
+              <option value="biaxial-1x1">Biaxial 1-over-1</option>
+              <option value="biaxial-2x2">Biaxial 2-over-2</option>
+              <option value="triaxial">Triaxial</option>
+            </select>
+          </label>
+          <label>
+            Carriers
+            <input id="carrierCount" type="range" min="8" max="200" value="48" step="2" />
+            <output id="carrierCountOut">48</output>
+          </label>
+          <label>
+            Braid angle
+            <input id="braidAngle" type="range" min="20" max="75" value="45" step="1" />
+            <output id="braidAngleOut">45 deg</output>
+          </label>
+          <label>
+            Yarn width
+            <input id="yarnWidth" type="range" min="0.5" max="8" value="2.5" step="0.1" />
+            <output id="yarnWidthOut">2.5 mm</output>
+          </label>
+          <label>
+            Takeup speed
+            <input id="takeupSpeed" type="range" min="20" max="800" value="180" step="10" />
+            <output id="takeupSpeedOut">180 mm/min</output>
+          </label>
+          <div class="toggle-row">
+            <label><input id="tendonToggle" type="checkbox" /> Tendons</label>
+            <label><input id="reinforcementToggle" type="checkbox" /> Reinforcement</label>
+            <label><input id="sensorToggle" type="checkbox" /> Sensor</label>
+          </div>
+        </section>
+
+        <section class="control-group">
+          <h2>Simulation</h2>
+          <div class="transport">
+            <button id="playBtn" type="button">Play</button>
+            <button id="resetBtn" type="button">Reset</button>
+          </div>
+          <label>
+            Timeline
+            <input id="timeline" type="range" min="0" max="1000" value="0" />
+            <output id="timelineOut">0%</output>
+          </label>
+          <div class="toggle-row">
+            <label><input id="meshToggle" type="checkbox" checked /> Mesh</label>
+            <label><input id="freeToggle" type="checkbox" checked /> Pull spans</label>
+            <label><input id="pathToggle" type="checkbox" checked /> Deposited</label>
+          </div>
+          <details class="lesson-panel">
+            <summary>
+              <span>Learning notes</span>
+              <small>Model, formulas, constraints</small>
+            </summary>
+            <div id="lessonPanel" class="lesson-content"></div>
+          </details>
+        </section>
+
+        <section class="control-group">
+          <h2>Export</h2>
+          <button id="gcodeBtn" type="button">Generate program</button>
+          <a id="downloadLink" class="download-link" download="braid-program.gcode">Download program</a>
+          <pre id="gcodePreview"></pre>
+        </section>
+      </aside>
+
+      <section class="workspace">
+        <div id="viewport"></div>
+        <div class="hud">
+          <div><span>Braid front</span><strong id="frontReadout">0 mm</strong></div>
+          <div><span>Carrier motion</span><strong id="rpmReadout">0</strong></div>
+          <div><span>Coverage est.</span><strong id="coverageReadout">0%</strong></div>
+        </div>
+        <div class="viewport-legend" aria-label="Viewport legend">
+          <span><i class="swatch swatch-cw"></i>Clockwise yarns</span>
+          <span><i class="swatch swatch-ccw"></i>Counter yarns</span>
+          <span><i class="swatch swatch-span"></i>Pull spans</span>
+        </div>
+        <div id="warnings" class="warnings"></div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
