@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import handModelUrl from "../Hand and Forearm - Full.stl?url";
 import "./styles.css";
 
@@ -8,9 +7,9 @@ const els = {
   viewport: document.querySelector("#viewport"),
   stlInput: document.querySelector("#stlInput"),
   sampleBtn: document.querySelector("#sampleBtn"),
-  branchSampleBtn: document.querySelector("#branchSampleBtn"),
   handSampleBtn: document.querySelector("#handSampleBtn"),
   sectionMode: document.querySelector("#sectionMode"),
+  branchRenderer: document.querySelector("#branchRenderer"),
   pattern: document.querySelector("#pattern"),
   tendonToggle: document.querySelector("#tendonToggle"),
   reinforcementToggle: document.querySelector("#reinforcementToggle"),
@@ -32,6 +31,10 @@ const els = {
   islandCount: document.querySelector("#islandCount"),
   branchCount: document.querySelector("#branchCount"),
   branchSummary: document.querySelector("#branchSummary"),
+  taskProgress: document.querySelector("#taskProgress"),
+  taskProgressLabel: document.querySelector("#taskProgressLabel"),
+  taskProgressValue: document.querySelector("#taskProgressValue"),
+  taskProgressBar: document.querySelector("#taskProgressBar"),
   lessonPanel: document.querySelector("#lessonPanel"),
   partLength: document.querySelector("#partLength"),
   avgRadius: document.querySelector("#avgRadius"),
@@ -48,12 +51,16 @@ const els = {
 
 const state = {
   geometry: null,
+  meshGraph: null,
   mesh: null,
   sections: [],
+  branchPlannerPlan: null,
+  branchPlannerKey: "",
   yarns: [],
   carriers: [],
   freeSpans: [],
   depositedGroup: new THREE.Group(),
+  plannerDebugGroup: new THREE.Group(),
   carrierGroup: new THREE.Group(),
   freeSpanGroup: new THREE.Group(),
   functionalGroup: new THREE.Group(),
@@ -64,6 +71,7 @@ const state = {
   branchTracks: [],
   branchCarrierPlan: new Map(),
   branchCarrierOffsets: new Map(),
+  branchCarrierAssignments: new Map(),
   baseWarnings: [],
   carrierCollision: null,
   progress: 0,
@@ -72,7 +80,15 @@ const state = {
   lastStatsKey: "",
   lastCollisionCheckMs: 0,
   collisionCheckIntervalMs: 250,
+  workerBusy: false,
+  pendingRegenerateTimer: 0,
+  regenerateVersion: 0,
+  activeWorkerVersion: 0,
 };
+
+const modelWorker = new Worker(new URL("./modelWorker.js", import.meta.url), { type: "module" });
+let workerRequestId = 0;
+const workerRequests = new Map();
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0e1110);
@@ -99,7 +115,7 @@ const grid = new THREE.GridHelper(260, 20, 0x4b5e4d, 0x263127);
 grid.rotation.x = Math.PI / 2;
 scene.add(grid);
 
-scene.add(state.depositedGroup, state.carrierGroup, state.freeSpanGroup, state.functionalGroup);
+scene.add(state.depositedGroup, state.plannerDebugGroup, state.carrierGroup, state.freeSpanGroup, state.functionalGroup);
 
 const meshMaterial = new THREE.MeshStandardMaterial({
   color: 0x8da594,
@@ -115,6 +131,10 @@ const yarnMaterials = [
   new THREE.LineBasicMaterial({ color: 0xffcf5d }),
 ];
 const freeMaterial = new THREE.LineBasicMaterial({ color: 0xf2f7ef, transparent: true, opacity: 0.82 });
+const plannerDebugMaterials = {
+  clockwise: new THREE.LineBasicMaterial({ color: 0x42e8ff, transparent: true, opacity: 0.95 }),
+  counterClockwise: new THREE.LineBasicMaterial({ color: 0xff6bd6, transparent: true, opacity: 0.95 }),
+};
 const carrierMaterialA = new THREE.MeshStandardMaterial({ color: 0x7fe0a5 });
 const carrierMaterialB = new THREE.MeshStandardMaterial({ color: 0xffcf5d });
 const functionalMaterials = {
@@ -128,6 +148,7 @@ const MACHINE = {
   carrierBranchClearanceMm: 18,
   carrierRingClearanceMm: 45,
   spoolDiameterMm: 9,
+  freeCarrierTargetTether: 0.18,
 };
 
 function resize() {
@@ -147,10 +168,74 @@ function updateOutputs() {
   els.timelineOut.value = `${Math.round(state.progress * 100)}%`;
 }
 
+modelWorker.addEventListener("message", (event) => {
+  const message = event.data ?? {};
+  const request = workerRequests.get(message.id);
+  if (!request) return;
+
+  if (message.type === "progress") {
+    setTaskProgress(message.label, message.value);
+    return;
+  }
+
+  workerRequests.delete(message.id);
+  if (message.type === "error") {
+    request.reject(new Error(message.error));
+    return;
+  }
+  request.resolve({ resultType: message.resultType, payload: message.payload });
+});
+
+function runWorkerTask(type, payload, transfer = []) {
+  const id = ++workerRequestId;
+  const promise = new Promise((resolve, reject) => {
+    workerRequests.set(id, { resolve, reject });
+  });
+  modelWorker.postMessage({ id, type, payload }, transfer);
+  return promise;
+}
+
+function setTaskProgress(label, value) {
+  const percent = Math.max(0, Math.min(100, Math.round(value)));
+  els.taskProgress.hidden = false;
+  els.taskProgressLabel.textContent = label;
+  els.taskProgressValue.value = `${percent}%`;
+  els.taskProgressBar.value = percent;
+}
+
+function hideTaskProgressSoon() {
+  setTimeout(() => {
+    if (!state.workerBusy) els.taskProgress.hidden = true;
+  }, 450);
+}
+
+function setWorkerBusy(label = "Working", value = 5, version = 0) {
+  state.workerBusy = true;
+  state.activeWorkerVersion = version;
+  setTaskProgress(label, value);
+}
+
+function clearWorkerBusy(version = state.activeWorkerVersion) {
+  if (version !== state.activeWorkerVersion) return;
+  state.workerBusy = false;
+  state.activeWorkerVersion = 0;
+  setTaskProgress("Complete", 100);
+  hideTaskProgressSoon();
+}
+
+function showWorkerError(error, version = state.activeWorkerVersion) {
+  if (version !== state.activeWorkerVersion) return;
+  state.workerBusy = false;
+  state.activeWorkerVersion = 0;
+  els.taskProgress.hidden = true;
+  els.warnings.textContent = error?.message ?? String(error);
+}
+
 function getConfig() {
   return {
     carrierCount: Number(els.carrierCount.value),
     sectionMode: els.sectionMode.value,
+    branchRenderer: els.branchRenderer.value,
     pattern: els.pattern.value,
     functionalYarns: {
       tendon: els.tendonToggle.checked,
@@ -163,23 +248,54 @@ function getConfig() {
   };
 }
 
-function setMeshGeometry(geometry) {
+function applyPreparedModel(prepared) {
   if (state.mesh) {
     scene.remove(state.mesh);
     state.mesh.geometry.dispose();
   }
 
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(prepared.position), 3));
+  if (prepared.normal) geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(prepared.normal), 3));
   geometry.computeVertexNormals();
-  geometry.computeBoundingBox();
-  centerGeometryXY(geometry);
+  geometry.boundingBox = boxFromJson(prepared.boundingBox);
   state.geometry = geometry;
+  state.meshGraph = { stats: prepared.meshGraphStats };
+  state.sections = reviveSections(prepared.sections);
+  state.branchTracks = reviveBranchTracks(prepared.branchTracks);
+  state.sliceInfo = prepared.sliceInfo;
+  state.branchPlannerPlan = null;
+  state.branchPlannerKey = "";
   state.mesh = new THREE.Mesh(geometry, meshMaterial);
   state.mesh.visible = els.meshToggle.checked;
   scene.add(state.mesh);
 
-  state.sections = sliceGeometry(geometry, sectionSampleCount(geometry), els.sectionMode.value);
   fitCameraToGeometry(geometry);
-  regenerate();
+  scheduleRegenerate(0);
+}
+
+function boxFromJson(box) {
+  return new THREE.Box3(
+    new THREE.Vector3(box.min.x, box.min.y, box.min.z),
+    new THREE.Vector3(box.max.x, box.max.y, box.max.z),
+  );
+}
+
+function reviveSections(serialized = []) {
+  return serialized.map(reviveSection);
+}
+
+function reviveSection(section) {
+  return {
+    ...section,
+    center: new THREE.Vector2(section.center.x, section.center.y),
+    contour: section.contour.map((point) => new THREE.Vector2(point.x, point.y)),
+    contours: section.contours?.map(reviveSection),
+  };
+}
+
+function reviveBranchTracks(serialized = []) {
+  return serialized.map((track) => ({ ...track, sections: reviveSections(track.sections) }));
 }
 
 function sectionSampleCount(geometry) {
@@ -454,11 +570,12 @@ function normalizeBranchTracks(tracks) {
       const centroidX = track.sections.reduce((sum, section) => sum + section.center.x, 0) / track.sections.length;
       const centroidY = track.sections.reduce((sum, section) => sum + section.center.y, 0) / track.sections.length;
       const avgPerimeter = track.sections.reduce((sum, section) => sum + section.perimeter, 0) / track.sections.length;
+      const normalizedPerimeter = normalizedBranchPerimeter(track.sections);
       const zMin = Math.min(...track.sections.map((section) => section.z));
       const zMax = Math.max(...track.sections.map((section) => section.z));
       const length = zMax - zMin;
-      const slenderness = length / Math.max(avgPerimeter, 1);
-      return { ...track, centroidX, centroidY, avgPerimeter, zMin, zMax, length, slenderness };
+      const slenderness = length / Math.max(normalizedPerimeter, 1);
+      return { ...track, centroidX, centroidY, avgPerimeter, normalizedPerimeter, zMin, zMax, length, slenderness };
     })
     .sort((a, b) => a.centroidX - b.centroidX);
 
@@ -469,6 +586,18 @@ function normalizeBranchTracks(tracks) {
     id: `F${index + 1}`,
     label: fingerLike.length === 5 ? `Finger ${index + 1}` : `Branch ${index + 1}`,
   }));
+}
+
+function normalizedBranchPerimeter(sections) {
+  const perimeters = sections
+    .map((section) => section.perimeter)
+    .filter((perimeter) => Number.isFinite(perimeter) && perimeter > 1)
+    .sort((a, b) => a - b);
+  if (perimeters.length === 0) return 1;
+  const start = Math.floor(perimeters.length * 0.2);
+  const end = Math.max(start + 1, Math.ceil(perimeters.length * 0.75));
+  const stable = perimeters.slice(start, end);
+  return stable[Math.floor(stable.length / 2)] ?? perimeters[Math.floor(perimeters.length / 2)];
 }
 
 function chooseFingerTracks(tracks) {
@@ -510,17 +639,33 @@ function wrap01(value) {
   return ((value % 1) + 1) % 1;
 }
 
-function regenerate() {
+function circularDelta(from, to) {
+  return ((to - from + 0.5) % 1 + 1) % 1 - 0.5;
+}
+
+function circularLerp(from, to, t) {
+  return wrap01(from + circularDelta(from, to) * THREE.MathUtils.clamp(t, 0, 1));
+}
+
+function smoothstep01(t) {
+  const x = THREE.MathUtils.clamp(t, 0, 1);
+  return x * x * (3 - 2 * x);
+}
+
+async function regenerate() {
   updateOutputs();
+  const version = ++state.regenerateVersion;
   state.lastStatsKey = "";
   state.lastCollisionCheckMs = 0;
   clearGroup(state.depositedGroup);
+  clearGroup(state.plannerDebugGroup);
   clearGroup(state.carrierGroup);
   clearGroup(state.freeSpanGroup);
   clearGroup(state.functionalGroup);
   state.yarns = [];
   state.carriers = [];
   state.freeSpans = [];
+  state.branchCarrierAssignments = new Map();
 
   if (!state.geometry || state.sections.length < 2) {
     els.warnings.textContent = "Load an STL or sample mandrel to generate braid paths.";
@@ -528,19 +673,139 @@ function regenerate() {
   }
 
   const cfg = getConfig();
+  if (!(cfg.sectionMode === "branches" && cfg.branchRenderer === "planner")) {
+    clearWorkerBusy(state.activeWorkerVersion);
+  }
+  if (cfg.sectionMode === "branches" && cfg.branchRenderer === "planner") {
+    const plannerKey = branchPlannerKey(cfg);
+    if (!state.branchPlannerPlan || state.branchPlannerKey !== plannerKey) {
+      setWorkerBusy("Routing branch yarns", 8, version);
+      try {
+        const { payload } = await runWorkerTask("branchPlan", {
+          carrierCount: cfg.carrierCount,
+          braidAngleDeg: cfg.braidAngleDeg,
+          pattern: cfg.pattern,
+        });
+        if (version !== state.regenerateVersion) {
+          clearWorkerBusy(version);
+          return;
+        }
+        state.branchPlannerPlan = revivePlan(payload.plan);
+        state.branchPlannerKey = plannerKey;
+        clearWorkerBusy(version);
+      } catch (error) {
+        if (version !== state.regenerateVersion) {
+          clearWorkerBusy(version);
+          return;
+        }
+        showWorkerError(error, version);
+        return;
+      }
+    }
+  } else {
+    state.branchPlannerPlan = null;
+    state.branchPlannerKey = "";
+  }
   state.baseWarnings = analyzeWarnings(cfg);
   state.carrierCollision = null;
   renderWarnings();
 
   if (cfg.sectionMode === "branches") {
-    buildBranchYarns(cfg);
+    if (cfg.branchRenderer === "planner") {
+      buildPlannerBranchYarns(cfg);
+    } else {
+      buildBranchYarns(cfg);
+    }
   } else {
     buildYarns(cfg);
   }
   buildCarriers(cfg);
+  if (cfg.branchRenderer !== "planner") buildPlannerDebugOverlays(cfg);
   buildFunctionalYarns(cfg);
   updateStats(cfg);
   updateFrame();
+}
+
+function scheduleRegenerate(delay = 120) {
+  window.clearTimeout(state.pendingRegenerateTimer);
+  state.pendingRegenerateTimer = window.setTimeout(() => {
+    regenerate();
+  }, delay);
+}
+
+function branchPlannerKey(cfg) {
+  return [
+    state.sections.length,
+    state.sliceInfo.maxIslandCount,
+    state.branchTracks.map((track) => `${track.id}:${track.sections.length}:${track.zMin.toFixed(2)}:${track.zMax.toFixed(2)}`).join(","),
+    cfg.carrierCount,
+    cfg.braidAngleDeg,
+    cfg.pattern,
+  ].join("|");
+}
+
+function revivePlan(plan) {
+  return {
+    ...plan,
+    yarnPolylines: plan.yarnPolylines.map((polyline) => ({
+      ...polyline,
+      points: polyline.points.map((point) => new THREE.Vector3(point.x, point.y, point.z)),
+      nodePoints: polyline.nodePoints.map((point) => new THREE.Vector3(point.x, point.y, point.z)),
+    })),
+  };
+}
+
+function buildPlannerBranchYarns() {
+  const polylines = state.branchPlannerPlan?.yarnPolylines ?? [];
+  const branchById = new Map(state.branchTracks.map((track) => [track.id, track]));
+  state.branchCarrierPlan = new Map();
+  state.branchCarrierOffsets = new Map();
+  state.branchCarrierAssignments = new Map();
+
+  for (const polyline of polylines) {
+    if (polyline.points.length < 2) continue;
+    const track = branchById.get(polyline.branchId);
+    const direction = polyline.family === "clockwise" ? 1 : -1;
+    const geometry = new THREE.BufferGeometry().setFromPoints(polyline.points);
+    geometry.setDrawRange(0, 0);
+    const line = new THREE.Line(geometry, yarnMaterials[direction === 1 ? 0 : 1]);
+    state.depositedGroup.add(line);
+    state.yarns.push({
+      points: polyline.points,
+      line,
+      direction,
+      phase: polyline.parentPhase ?? 0,
+      branchPhase: polyline.childPhase ?? 0,
+      track,
+      branchId: polyline.branchId,
+      pathSections: polyline.points.map((point) => sectionFromPlannerPoint(point, track)),
+      localIndex: polyline.childSlot ?? 0,
+      globalIndex: polyline.parentSlot ?? state.yarns.length,
+      plannerRoute: true,
+      plannerRouteRole: polyline.role,
+      yarnId: polyline.yarnId,
+    });
+  }
+
+  state.yarns.sort((a, b) => a.globalIndex - b.globalIndex);
+  state.yarns.forEach((yarn, index) => {
+    yarn.carrierDisplayIndex = index;
+  });
+  for (const track of state.branchTracks) {
+    const count = state.yarns.filter((yarn) => yarn.branchId === track.id || yarn.track?.id === track.id).length;
+    state.branchCarrierPlan.set(track.id, count);
+  }
+}
+
+function sectionFromPlannerPoint(point, track) {
+  const nearest = track ? nearestTrackSection(track, point.z) : nearestSectionAtZ(point.z);
+  const center = nearest?.center ?? new THREE.Vector2(point.x, point.y);
+  return {
+    z: point.z,
+    center,
+    avgRadius: nearest?.avgRadius ?? Math.max(Math.hypot(point.x - center.x, point.y - center.y), 1),
+    perimeter: nearest?.perimeter ?? 1,
+  };
 }
 
 function buildBranchYarns(cfg) {
@@ -550,78 +815,98 @@ function buildBranchYarns(cfg) {
   const carrierPlan = allocateBranchCarriers(tracks, cfg.carrierCount);
   state.branchCarrierPlan = carrierPlan;
   state.branchCarrierOffsets = new Map();
-  let globalCarrierOffset = 0;
+  const assignments = assignBranchYarns(tracks, carrierPlan);
+  state.branchCarrierAssignments = assignments.byTrack;
 
   for (let trackIndex = 0; trackIndex < tracks.length; trackIndex += 1) {
     const track = tracks[trackIndex];
-    const yarnsPerBranch = carrierPlan.get(track.id) ?? 4;
-    const branchHalf = Math.max(1, yarnsPerBranch / 2);
-    state.branchCarrierOffsets.set(track.id, globalCarrierOffset);
+    const pathSections = buildContinuousBranchSections(track);
+    if (pathSections.length < 2) continue;
 
-    for (let i = 0; i < yarnsPerBranch; i += 1) {
-      const direction = i < branchHalf ? 1 : -1;
-      const phase = (i % branchHalf) / branchHalf;
-      const points = [];
-      let u = phase;
-      const pathSections = buildContinuousBranchSections(track);
-      points.push(surfacePoint(pathSections[0], u));
-
-      for (let s = 1; s < pathSections.length; s += 1) {
-        const prev = pathSections[s - 1];
-        const section = pathSections[s];
-        const dz = section.z - prev.z;
-        const perimeter = Math.max((section.perimeter + prev.perimeter) / 2, 1);
-        u += direction * stepMultiplier * ((dz * tanAngle) / perimeter);
-        points.push(surfacePoint(section, u));
-      }
-
+    for (const assignment of assignments.byTrack.get(track.id) ?? []) {
+      const points = buildAssignedBranchYarnPoints(assignment, pathSections, tanAngle, stepMultiplier);
       const geometry = buildDepositedBranchGeometry(points, pathSections);
       geometry.setDrawRange(0, 0);
-      const line = new THREE.LineSegments(geometry, yarnMaterials[i < branchHalf ? 0 : 1]);
+      const line = new THREE.LineSegments(geometry, yarnMaterials[assignment.direction === 1 ? 0 : 1]);
       state.depositedGroup.add(line);
       state.yarns.push({
         points,
         line,
-        direction,
-        phase,
+        direction: assignment.direction,
+        phase: assignment.rootPhase,
+        branchPhase: assignment.branchPhase,
         track,
         pathSections,
-        branchHalf,
-        localIndex: i,
-        globalIndex: globalCarrierOffset + i,
+        branchHalf: assignment.branchHalf,
+        localIndex: assignment.localIndex,
+        globalIndex: assignment.globalIndex,
         trackIndex,
         branchDrawCounts: buildBranchDrawCounts(pathSections),
       });
     }
-    globalCarrierOffset += yarnsPerBranch;
   }
+
+  state.yarns.sort((a, b) => a.globalIndex - b.globalIndex);
+}
+
+function buildBranchOnlySections(track) {
+  return dedupeSectionsByZ(track.sections).sort((a, b) => a.z - b.z);
 }
 
 function buildContinuousBranchSections(track) {
-  const rootSections = state.sections.filter(
-    (section) => section.z < track.zMin && (section.contours?.length ?? section.islandCount) <= 1,
-  );
-  const transitionSection = nearestRootTransitionSection(track);
-  const sections = [...rootSections];
-  if (transitionSection && !sections.some((section) => Math.abs(section.z - transitionSection.z) < 1e-6)) {
-    sections.push(transitionSection);
-  }
-  sections.push(...track.sections);
+  const firstSplitZ = firstBranchSplitZ();
+  const rootSections = buildBranchRootSections()
+    .filter((section) => section.z <= firstSplitZ)
+    .map((section) => ({ ...section, braidRegion: "root", branchMix: 0 }));
+  const junctionSections = state.sections
+    .filter((section) => section.z > firstSplitZ && section.z < track.zMin)
+    .map((section) => branchEnvelopeSection(track, section, "junction"))
+    .filter(Boolean);
+  const branchSections = track.sections.map((section) => ({
+    ...section,
+    envelopeSection: envelopeSectionAtZ(section.z),
+    braidRegion: "branch",
+    branchMix: branchTransitionMix(track, section),
+  }));
+  const sections = [...rootSections, ...junctionSections, ...branchSections];
   return dedupeSectionsByZ(sections).sort((a, b) => a.z - b.z);
 }
 
-function nearestRootTransitionSection(track) {
-  let best = null;
-  let bestDistance = Infinity;
-  for (const section of state.sections) {
-    if (section.z > track.zMin) continue;
-    const distance = Math.abs(section.z - track.zMin);
-    if (distance < bestDistance) {
-      best = section;
-      bestDistance = distance;
-    }
-  }
-  return best;
+function branchEnvelopeSection(track, section, region) {
+  const chosen = envelopeSectionFromSection(section);
+  if (!chosen) return null;
+  const span = Math.max(track.zMin - firstBranchSplitZ(), averageSectionSpacing(state.sections));
+  const branchMix = smoothstep01((section.z - firstBranchSplitZ()) / span);
+  return { ...chosen, braidRegion: region, branchMix };
+}
+
+function envelopeSectionAtZ(z) {
+  const source = nearestSectionAtZ(z);
+  return source ? envelopeSectionFromSection(source) : null;
+}
+
+function nearestSectionAtZ(z) {
+  return state.sections.reduce((best, section) => {
+    const distance = Math.abs(section.z - z);
+    return !best || distance < best.distance ? { section, distance } : best;
+  }, null)?.section;
+}
+
+function envelopeSectionFromSection(section) {
+  const contours = section.contours ?? [];
+  if (contours.length <= 1) return section;
+  const contour = convexHull(contours.flatMap((contourSection) => contourSection.contour));
+  if (contour.length < 5) return section;
+  const envelope = makeSection(section.z, contour, contours.length);
+  envelope.contours = contours;
+  return envelope;
+}
+
+function nearestTrackSection(track, z) {
+  return track.sections.reduce((best, section) => {
+    const distance = Math.abs(section.z - z);
+    return !best || distance < best.distance ? { section, distance } : best;
+  }, null)?.section;
 }
 
 function dedupeSectionsByZ(sections) {
@@ -636,7 +921,6 @@ function buildDepositedBranchGeometry(points, sections, endIndex = points.length
   const segments = [];
   const last = Math.min(endIndex, points.length - 1, sections.length - 1);
   for (let i = 1; i <= last; i += 1) {
-    if (isRootToBranchJump(sections[i - 1], sections[i])) continue;
     segments.push(points[i - 1], points[i]);
   }
   return new THREE.BufferGeometry().setFromPoints(segments);
@@ -646,7 +930,7 @@ function branchDrawVertexCount(sections, endIndex) {
   const last = Math.min(endIndex, sections.length - 1);
   let count = 0;
   for (let i = 1; i <= last; i += 1) {
-    if (!isRootToBranchJump(sections[i - 1], sections[i])) count += 2;
+    count += 2;
   }
   return count;
 }
@@ -655,19 +939,199 @@ function buildBranchDrawCounts(sections) {
   const counts = [0];
   let count = 0;
   for (let i = 1; i < sections.length; i += 1) {
-    if (!isRootToBranchJump(sections[i - 1], sections[i])) count += 2;
+    count += 2;
     counts[i] = count;
   }
   return counts;
 }
 
-function isRootToBranchJump(previous, current) {
-  const previousIsRoot = (previous.contours?.length ?? previous.islandCount) <= 1;
-  const currentIsBranch = current.islandCount > 1;
-  if (!previousIsRoot || !currentIsBranch) return false;
-  const centerGap = previous.center.distanceTo(current.center);
-  const allowedSurfaceReach = previous.avgRadius + current.avgRadius + 6;
-  return centerGap > allowedSurfaceReach;
+function assignBranchYarns(tracks, carrierPlan) {
+  const totalYarns = Math.max(1, [...carrierPlan.values()].reduce((sum, count) => sum + count, 0));
+  const globalHalf = Math.max(1, Math.floor(totalYarns / 2));
+  const splitSection = nearestRootSectionAtOrBefore(firstBranchSplitZ()) ?? state.sections[0];
+  const byTrack = new Map(tracks.map((track) => [track.id, []]));
+
+  assignBranchYarnFamily({
+    tracks,
+    carrierPlan,
+    byTrack,
+    splitSection,
+    globalHalf,
+    familyStart: 0,
+    familyCount: globalHalf,
+    direction: 1,
+  });
+  assignBranchYarnFamily({
+    tracks,
+    carrierPlan,
+    byTrack,
+    splitSection,
+    globalHalf,
+    familyStart: globalHalf,
+    familyCount: totalYarns - globalHalf,
+    direction: -1,
+  });
+
+  for (const track of tracks) {
+    const assignments = byTrack.get(track.id) ?? [];
+    assignments.sort((a, b) => a.localIndex - b.localIndex);
+    if (assignments.length > 0) {
+      state.branchCarrierOffsets.set(track.id, Math.min(...assignments.map((item) => item.globalIndex)));
+    }
+  }
+  return { byTrack, totalYarns, globalHalf };
+}
+
+function assignBranchYarnFamily({ tracks, carrierPlan, byTrack, splitSection, globalHalf, familyStart, familyCount, direction }) {
+  const roots = Array.from({ length: familyCount }, (_, i) => {
+    const globalIndex = familyStart + i;
+    return { globalIndex, phase: interleavedCarrierPhase(globalIndex, globalHalf) };
+  }).sort((a, b) => a.phase - b.phase);
+  const orderedTracks = tracks
+    .map((track) => ({ track, angle: branchAnchorPhase(splitSection, track) }))
+    .sort((a, b) => a.angle - b.angle)
+    .map((item) => item.track);
+  const start = bestAngularAssignmentStart(roots, orderedTracks, carrierPlan, splitSection);
+  const rotatedRoots = roots.slice(start).concat(roots.slice(0, start));
+  let cursor = 0;
+
+  for (const track of orderedTracks) {
+    const branchHalf = Math.max(1, Math.floor((carrierPlan.get(track.id) ?? 0) / 2));
+    for (let familySlot = 0; familySlot < branchHalf && cursor < rotatedRoots.length; familySlot += 1) {
+      const root = rotatedRoots[cursor];
+      cursor += 1;
+      const localIndex = direction === 1 ? familySlot : branchHalf + familySlot;
+      byTrack.get(track.id)?.push({
+        track,
+        globalIndex: root.globalIndex,
+        localIndex,
+        direction,
+        rootPhase: root.phase,
+        branchPhase: interleavedCarrierPhase(localIndex, branchHalf),
+        branchHalf,
+      });
+    }
+  }
+}
+
+function branchAnchorPhase(rootSection, track) {
+  const anchor = track.sections[0]?.center;
+  if (!anchor) return 0;
+  const branchAngle = Math.atan2(anchor.y - rootSection.center.y, anchor.x - rootSection.center.x);
+  return wrap01(branchAngle / (Math.PI * 2));
+}
+
+function bestAngularAssignmentStart(roots, orderedTracks, carrierPlan, splitSection) {
+  if (roots.length === 0) return 0;
+  let bestStart = 0;
+  let bestCost = Infinity;
+  for (let start = 0; start < roots.length; start += 1) {
+    const rotated = roots.slice(start).concat(roots.slice(0, start));
+    let cursor = 0;
+    let cost = 0;
+    for (const track of orderedTracks) {
+      const quota = Math.max(1, Math.floor((carrierPlan.get(track.id) ?? 0) / 2));
+      const target = branchAnchorPhase(splitSection, track);
+      for (let i = 0; i < quota && cursor < rotated.length; i += 1) {
+        cost += Math.abs(circularDelta(rotated[cursor].phase, target));
+        cursor += 1;
+      }
+    }
+    if (cost < bestCost) {
+      bestCost = cost;
+      bestStart = start;
+    }
+  }
+  return bestStart;
+}
+
+function buildAssignedBranchYarnPoints(assignment, pathSections, tanAngle, stepMultiplier) {
+  const points = [];
+  let rootU = assignment.rootPhase;
+  let branchU = assignment.branchPhase;
+  points.push(surfacePoint(pathSections[0], rootU));
+
+  for (let s = 1; s < pathSections.length; s += 1) {
+    const prev = pathSections[s - 1];
+    const section = pathSections[s];
+    const dz = section.z - prev.z;
+    const perimeter = Math.max((section.perimeter + prev.perimeter) / 2, 1);
+    const step = assignment.direction * stepMultiplier * ((dz * tanAngle) / perimeter);
+    rootU += step;
+    branchU += step;
+    const branchMix = section.braidRegion === "root" ? 0 : section.branchMix ?? branchTransitionMix(assignment.track, section);
+    points.push(branchTransferPoint(section, rootU, branchU, branchMix));
+  }
+
+  return points;
+}
+
+function branchTransferPoint(section, rootU, branchU, branchMix) {
+  if (section.braidRegion === "branch" && section.envelopeSection && branchMix < 1) {
+    const envelopePoint = surfacePoint(section.envelopeSection, rootU);
+    const branchPoint = surfacePoint(section, branchU);
+    return envelopePoint.lerp(branchPoint, branchMix);
+  }
+  return surfacePoint(section, circularLerp(rootU, branchU, branchMix));
+}
+
+function buildNodeClosureYarns() {
+  const tracks = [...state.branchTracks].sort((a, b) => a.centroidX - b.centroidX);
+  if (tracks.length < 2) return;
+
+  for (let i = 0; i < tracks.length - 1; i += 1) {
+    const left = tracks[i];
+    const right = tracks[i + 1];
+    for (const direction of [1, -1]) {
+      for (let lane = 0; lane < 2; lane += 1) {
+        const points = buildNodeClosurePath(left, right, direction, lane);
+        if (points.length < 2) continue;
+        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        geometry.setDrawRange(0, 0);
+        const line = new THREE.Line(geometry, yarnMaterials[direction === 1 ? 0 : 1]);
+        state.depositedGroup.add(line);
+        state.yarns.push({
+          points,
+          line,
+          direction,
+          pathSections: points.map((point) => ({
+            z: point.z,
+            center: new THREE.Vector2(point.x, point.y),
+            avgRadius: 1,
+            perimeter: 1,
+          })),
+          nodeLock: true,
+        });
+      }
+    }
+  }
+}
+
+function buildNodeClosurePath(left, right, direction, lane) {
+  const zStart = Math.min(left.zMin, right.zMin);
+  const zEnd = Math.min(Math.max(left.zMin, right.zMin) + Math.max(branchCarrierPerimeter(left), branchCarrierPerimeter(right)) * 0.45, left.zMax, right.zMax);
+  const sections = state.sections.filter((section) => section.z >= zStart && section.z <= zEnd);
+  const points = [];
+  const phaseA = lane === 0 ? 0.18 : 0.68;
+  const phaseB = lane === 0 ? 0.82 : 0.32;
+
+  for (let i = 0; i < sections.length; i += 1) {
+    const section = sections[i];
+    const leftSection = nearestTrackSection(left, section.z);
+    const rightSection = nearestTrackSection(right, section.z);
+    if (!leftSection || !rightSection) continue;
+    const t = sections.length <= 1 ? 0 : i / (sections.length - 1);
+    const alternate = (i + lane + (direction === 1 ? 0 : 1)) % 2 === 0;
+    const source = alternate ? leftSection : rightSection;
+    const target = alternate ? rightSection : leftSection;
+    const u = wrap01((alternate ? phaseA : phaseB) + direction * t * 0.35);
+    const v = wrap01((alternate ? phaseB : phaseA) - direction * t * 0.35);
+    const a = surfacePoint(source, u);
+    const b = surfacePoint(target, v);
+    points.push(a.lerp(b, 0.42));
+  }
+
+  return points;
 }
 
 function allocateBranchCarriers(tracks, totalCarriers) {
@@ -676,11 +1140,11 @@ function allocateBranchCarriers(tracks, totalCarriers) {
 
   const minEven = 4;
   const available = Math.max(totalCarriers, tracks.length * minEven);
-  const totalPerimeter = Math.max(tracks.reduce((sum, track) => sum + track.avgPerimeter, 0), 1);
+  const totalPerimeter = Math.max(tracks.reduce((sum, track) => sum + branchCarrierPerimeter(track), 0), 1);
   let assigned = 0;
 
   for (const track of tracks) {
-    const share = Math.max(minEven, Math.round((available * track.avgPerimeter) / totalPerimeter / 2) * 2);
+    const share = Math.max(minEven, Math.round((available * branchCarrierPerimeter(track)) / totalPerimeter / 2) * 2);
     plan.set(track.id, share);
     assigned += share;
   }
@@ -695,13 +1159,45 @@ function allocateBranchCarriers(tracks, totalCarriers) {
   }
 
   while (assigned + 2 <= available) {
-    const candidates = [...tracks].sort((a, b) => a.avgPerimeter / (plan.get(a.id) ?? 1) - b.avgPerimeter / (plan.get(b.id) ?? 1));
+    const candidates = [...tracks].sort(
+      (a, b) => branchCarrierPerimeter(a) / (plan.get(a.id) ?? 1) - branchCarrierPerimeter(b) / (plan.get(b.id) ?? 1),
+    );
     const track = candidates[candidates.length - 1];
     plan.set(track.id, (plan.get(track.id) ?? minEven) + 2);
     assigned += 2;
   }
 
   return plan;
+}
+
+function branchCarrierPerimeter(track) {
+  return Math.max(track.normalizedPerimeter ?? track.avgPerimeter ?? 1, 1);
+}
+
+function averageSectionSpacing(sections) {
+  if (sections.length < 2) return 1;
+  let total = 0;
+  let count = 0;
+  for (let i = 1; i < sections.length; i += 1) {
+    const dz = Math.abs(sections[i].z - sections[i - 1].z);
+    if (dz > 1e-6) {
+      total += dz;
+      count += 1;
+    }
+  }
+  return count > 0 ? total / count : 1;
+}
+
+function branchTransitionLength(track) {
+  const spacing = averageSectionSpacing(track.sections);
+  const requested = Math.max(branchCarrierPerimeter(track) * 0.75, spacing * 6);
+  const limit = Math.max(spacing, track.length * 0.45);
+  return Math.max(spacing, Math.min(requested, limit));
+}
+
+function branchTransitionMix(track, section) {
+  if (section.z < track.zMin) return 0;
+  return smoothstep01((section.z - track.zMin) / branchTransitionLength(track));
 }
 
 function buildYarns(cfg) {
@@ -765,10 +1261,45 @@ function buildFunctionalYarns(cfg) {
   }
 }
 
+function buildPlannerDebugOverlays(cfg) {
+  if (cfg.sectionMode !== "branches") return;
+  const polylines = state.branchPlannerPlan?.yarnPolylines ?? [];
+  for (const polyline of polylines) {
+    if (polyline.points.length < 2) continue;
+    const geometry = new THREE.BufferGeometry().setFromPoints(polyline.points);
+    const material = plannerDebugMaterials[polyline.family] ?? plannerDebugMaterials.clockwise;
+    const line = new THREE.Line(geometry, material);
+    line.userData.plannerRoute = {
+      yarnId: polyline.yarnId,
+      branchId: polyline.branchId,
+      length: polyline.length,
+    };
+    state.plannerDebugGroup.add(line);
+  }
+}
+
 function buildBranchFunctionalPaths(roles) {
   const paths = [];
+  const rootSections = buildBranchRootSections();
+  for (const role of roles) {
+    const offsets = functionalOffsets(role);
+    for (let i = 0; i < offsets.length; i += 1) {
+      const u = offsets[i];
+      if (rootSections.length >= 2) {
+        paths.push({
+          role,
+          id: `root-${role}-${i + 1}`,
+          branchId: "root",
+          branchLabel: "Arm and palm",
+          sliding: role === "tendon",
+          braidedIn: role !== "tendon",
+          points: rootSections.map((section) => surfacePoint(section, u)),
+        });
+      }
+    }
+  }
   for (const track of state.branchTracks) {
-    const sections = buildContinuousBranchSections(track);
+    const sections = buildBranchOnlySections(track);
     for (const role of roles) {
       const offsets = functionalOffsets(role);
       for (let i = 0; i < offsets.length; i += 1) {
@@ -786,6 +1317,25 @@ function buildBranchFunctionalPaths(roles) {
     }
   }
   return paths;
+}
+
+function buildBranchRootSections() {
+  if (state.branchTracks.length === 0) return [];
+  const firstSplitZ = firstBranchSplitZ();
+  return state.sections.filter((section) => section.z <= firstSplitZ && (section.contours?.length ?? section.islandCount) <= 1);
+}
+
+function firstBranchSplitZ() {
+  if (state.branchTracks.length === 0) return state.sections[0]?.z ?? 0;
+  return Math.min(...state.branchTracks.map((track) => track.zMin));
+}
+
+function nearestRootSectionAtOrBefore(z) {
+  return buildBranchRootSections().reduce((best, section) => {
+    if (section.z > z) return best;
+    const distance = z - section.z;
+    return !best || distance < best.distance ? { section, distance } : best;
+  }, null)?.section;
 }
 
 function buildRootFunctionalPaths(roles) {
@@ -832,9 +1382,10 @@ function buildCarriers(cfg) {
 
   const carrierGeom = new THREE.SphereGeometry(3.3, 16, 12);
   const half = Math.floor(cfg.carrierCount / 2);
-  const carrierTotal = state.yarns.length || cfg.carrierCount;
+  const carrierYarns = state.yarns.filter((yarn) => !yarn.nodeLock);
+  const carrierTotal = carrierYarns.length || cfg.carrierCount;
   for (let i = 0; i < carrierTotal; i += 1) {
-    const yarn = state.yarns[i];
+    const yarn = carrierYarns[i];
     const mesh = new THREE.Mesh(carrierGeom, yarn?.direction === -1 || (!yarn && i >= half) ? carrierMaterialB : carrierMaterialA);
     mesh.userData.carrierId = carrierIdForYarn(yarn, i);
     state.carrierGroup.add(mesh);
@@ -872,13 +1423,26 @@ function updateStats(cfg) {
   const length = box.max.z - box.min.z;
   const avgRadius = state.sections.reduce((sum, section) => sum + section.avgRadius, 0) / state.sections.length;
   const circumference = Math.max(2 * Math.PI * avgRadius, 1);
-  const yarnCount = cfg.sectionMode === "branches" && state.yarns.length > 0 ? state.yarns.length : cfg.carrierCount;
-  const coverage = Math.min(100, (yarnCount * cfg.yarnWidthMm * 100) / circumference);
+  const activeYarnCount = state.yarns.filter((yarn) => !yarn.nodeLock).length;
+  const yarnCount = cfg.sectionMode === "branches" && activeYarnCount > 0 ? activeYarnCount : cfg.carrierCount;
+  const theoreticalCoverage = Math.min(100, (yarnCount * cfg.yarnWidthMm * 100) / circumference);
+  const braidedCoverage = state.branchPlannerPlan?.stats?.density?.braidedCoveragePercent;
+  const coverage =
+    cfg.sectionMode === "branches" && cfg.branchRenderer === "planner" && Number.isFinite(braidedCoverage)
+      ? braidedCoverage
+      : theoreticalCoverage;
   const rpm = carrierRpm(cfg, avgRadius);
   const statsKey = [
     state.sections.length,
     state.sliceInfo.maxIslandCount,
     state.branchTracks.length,
+    cfg.branchRenderer,
+    state.meshGraph?.stats?.vertexCount ?? 0,
+    state.meshGraph?.stats?.edgeCount ?? 0,
+    state.branchPlannerPlan?.stats?.topology?.assignedYarnCount ?? 0,
+    state.branchPlannerPlan?.stats?.routing?.routedPolylineCount ?? 0,
+    state.branchPlannerPlan?.stats?.density?.braidedCoveragePercent?.toFixed?.(1) ?? "n/a",
+    state.branchPlannerPlan?.stats?.density?.singleStrandOnlyPercent?.toFixed?.(1) ?? "n/a",
     length.toFixed(1),
     avgRadius.toFixed(1),
     coverage.toFixed(0),
@@ -901,7 +1465,10 @@ function updateStats(cfg) {
   els.branchCount.textContent = cfg.sectionMode === "branches" ? String(state.branchTracks.length) : "0";
   els.partLength.textContent = `${length.toFixed(1)} mm`;
   els.avgRadius.textContent = `${avgRadius.toFixed(1)} mm`;
-  els.coverageReadout.textContent = `${coverage.toFixed(0)}%`;
+  els.coverageReadout.textContent =
+    cfg.sectionMode === "branches" && cfg.branchRenderer === "planner"
+      ? `${coverage.toFixed(0)}% braided`
+      : `${coverage.toFixed(0)}%`;
   els.rpmReadout.textContent = cfg.sectionMode === "branches" ? "free 2D" : `${rpm.toFixed(1)} rpm`;
   updateBranchSummary(cfg);
   updateLessonPanel(cfg, avgRadius, rpm, coverage);
@@ -920,10 +1487,25 @@ function updateLessonPanel(cfg, avgRadius, rpm, coverage) {
     <ul class="lesson-list">
       <li>${patternText}</li>
       <li><code>tan(angle) = circumferential speed / takeup speed</code></li>
-      <li>Estimated pitch: ${pitch.toFixed(1)} mm per wrap. Carrier speed: ${cfg.sectionMode === "branches" ? "free-carrier path" : `${rpm.toFixed(2)} rpm`}. Coverage: ${coverage.toFixed(0)}%.</li>
+      <li>Estimated pitch: ${pitch.toFixed(1)} mm per wrap. Carrier speed: ${cfg.sectionMode === "branches" ? "free-carrier path" : `${rpm.toFixed(2)} rpm`}. Coverage: ${cfg.sectionMode === "branches" && cfg.branchRenderer === "planner" ? `${coverage.toFixed(0)}% braided` : `${coverage.toFixed(0)}%`}.</li>
+      <li>${branchStrategyLesson(cfg)}</li>
       <li>${functionalLesson(cfg)}</li>
-      <li>Key constraints: branch topology, yarn coverage, carrier separation, collisions, tension, and clean start/end regions.</li>
+      <li>Key constraints: conserved branch topology, local braid angle, yarn coverage, carrier separation, collisions, tension, and clean start/end regions.</li>
     </ul>`;
+}
+
+function branchStrategyLesson(cfg) {
+  if (cfg.sectionMode !== "branches") {
+    return "Branch strategy off: this mode treats the part as a tube-like contour, so ramified junction quality is not evaluated.";
+  }
+  if (cfg.branchRenderer !== "planner") {
+    return "Legacy branch renderer: useful for comparison, but it does not prove continuity across the junction.";
+  }
+  const density = state.branchPlannerPlan?.stats?.density;
+  if (!density) {
+    return "Planner strategy: preserve continuous yarn IDs from the root, route branch-local contact paths, then measure quality at the junction.";
+  }
+  return `Planner strategy: continuous yarn IDs, controlled branch routing, and branch-zone quality checks. Current proof point: ${density.braidedCoveragePercent.toFixed(0)}% braided coverage with ${density.unsupportedSpanCount} long spans flagged.`;
 }
 
 function functionalLesson(cfg) {
@@ -942,16 +1524,38 @@ function updateBranchSummary(cfg) {
     return;
   }
 
-  els.branchSummary.innerHTML = state.branchTracks
+  const plannerCard = branchPlannerSummaryCard();
+  els.branchSummary.innerHTML =
+    plannerCard +
+    state.branchTracks
     .map((track) => {
       const carriers = state.branchCarrierPlan.get(track.id) ?? 0;
       const length = Math.max(track.zMax - track.zMin, 0);
+      const perimeter = branchCarrierPerimeter(track);
       return `<div class="branch-card">
         <strong>${track.label}</strong><span>${carriers} carriers</span>
-        <span>${length.toFixed(1)} mm branch</span><span>${track.avgPerimeter.toFixed(1)} mm perimeter</span>
+        <span>${length.toFixed(1)} mm branch</span><span>${perimeter.toFixed(1)} mm perimeter</span>
       </div>`;
     })
     .join("");
+}
+
+function branchPlannerSummaryCard() {
+  const plan = state.branchPlannerPlan;
+  if (!plan?.stats?.mesh) return "";
+  const mesh = plan.stats.mesh;
+  const branch = plan.stats.branchGraph;
+  const topology = plan.stats.topology;
+  const routing = plan.stats.routing;
+  const density = plan.stats.density;
+  return `<div class="branch-card">
+    <strong>Continuity planner</strong><span>${mesh.faceCount} faces</span>
+    <span>${mesh.vertexCount} vertices / ${mesh.edgeCount} edges</span>
+    <span>${branch.branchCount} outlets, ${topology.assignedYarnCount} conserved yarns</span>
+    <span>${routing.routedPolylineCount}/${routing.attemptedRouteCount} routes shown, ${routing.terminatedRouteCount ?? 0} terminated</span>
+    <span>${density.braidedCoveragePercent.toFixed(0)}% branch-zone coverage, ${density.singleStrandOnlyPercent.toFixed(0)}% single-strand only</span>
+    <span>${density.unsupportedSpanCount} long spans, ${density.minimumRouteSpacing === null ? "n/a" : `${density.minimumRouteSpacing.toFixed(1)} mm`} min spacing</span>
+  </div>`;
 }
 
 function carrierRpm(cfg, radius) {
@@ -969,7 +1573,7 @@ function analyzeWarnings(cfg) {
   if (state.sliceInfo.branchedSectionCount > 0) {
     if (cfg.sectionMode === "branches") {
       warnings.push(
-        `${state.branchTracks.length} branch contours detected. Previewing continuous root-to-branch yarns with independent carriers on one shared 2D plane.`,
+        `${state.branchTracks.length} branch contours detected. ${cfg.branchRenderer === "planner" ? "Planner-routed branch preview is active." : "Legacy contour-interpolated branch preview is active for comparison."}`,
       );
     } else {
       const mode = cfg.sectionMode === "envelope" ? "outer envelope" : "largest island";
@@ -982,6 +1586,16 @@ function analyzeWarnings(cfg) {
   if (cfg.braidAngleDeg < 25) warnings.push("Low braid angle: coverage may be sparse.");
   if (cfg.pattern === "triaxial" && cfg.sectionMode === "branches") {
     warnings.push("Triaxial branch mode is illustrative: axial yarn routing at finger junctions needs a dedicated junction solver.");
+  }
+  if (cfg.sectionMode === "branches" && state.branchPlannerPlan) {
+    const mesh = state.branchPlannerPlan.stats.mesh;
+    const topology = state.branchPlannerPlan.stats.topology;
+    const routing = state.branchPlannerPlan.stats.routing;
+    const density = state.branchPlannerPlan.stats.density;
+    warnings.push(
+      `Continuity planner: ${mesh.faceCount} faces, ${mesh.edgeCount} edges, average vertex degree ${mesh.averageVertexDegree.toFixed(1)}, ${topology.assignedYarnCount}/${topology.requestedYarnCount} conserved yarns assigned by branch locality, ${routing.routedPolylineCount}/${routing.attemptedRouteCount} continuous surface routes shown, ${routing.terminatedRouteCount ?? 0} terminated, ${density.unsupportedSpanCount} branch-zone long spans flagged.`,
+    );
+    warnings.push(...state.branchPlannerPlan.warnings);
   }
   if (cfg.functionalYarns.tendon) {
     warnings.push("Tendon paths are routing guides only: real tendons need sleeves, anchors, friction limits, and actuation-side exits.");
@@ -1006,6 +1620,7 @@ function updateFrame() {
   const modelOffsetZ = planeZ - frontSection.z;
 
   state.depositedGroup.visible = els.pathToggle.checked;
+  state.plannerDebugGroup.visible = els.pathToggle.checked && cfg.sectionMode === "branches";
   state.freeSpanGroup.visible = els.freeToggle.checked;
   if (state.mesh) state.mesh.visible = els.meshToggle.checked;
   setModelFeedOffset(modelOffsetZ);
@@ -1037,48 +1652,139 @@ function updateFrame() {
 }
 
 function updateBranchFrame(cfg) {
-  const avgRadius = state.sections.reduce((sum, section) => sum + section.avgRadius, 0) / state.sections.length;
-  const rpm = carrierRpm(cfg, avgRadius);
-  const spin = state.progress * Math.PI * 2 * Math.max(1, rpm);
   const planeZ = carrierPlaneZ();
   let frontZ = 0;
   const frames = [];
+  let carrierIndex = 0;
 
   for (let i = 0; i < state.yarns.length; i += 1) {
     const yarn = state.yarns[i];
     const maxIndex = Math.max(1, Math.floor((yarn.points.length - 1) * state.progress));
-    yarn.line.geometry.setDrawRange(0, yarn.branchDrawCounts?.[maxIndex] ?? branchDrawVertexCount(yarn.pathSections, maxIndex));
+    if (yarn.nodeLock) {
+      yarn.line.geometry.setDrawRange(0, maxIndex + 1);
+      frontZ = Math.max(frontZ, yarn.points[maxIndex]?.z ?? frontZ);
+      continue;
+    }
+    if (yarn.plannerRoute) {
+      yarn.line.geometry.setDrawRange(0, maxIndex + 1);
+    } else {
+      yarn.line.geometry.setDrawRange(0, yarn.branchDrawCounts?.[maxIndex] ?? branchDrawVertexCount(yarn.pathSections, maxIndex));
+    }
 
     const section = yarn.pathSections[maxIndex] ?? yarn.track.sections[Math.min(maxIndex, yarn.track.sections.length - 1)];
-    const localDenom = yarn.branchHalf;
-    const carrierTotalHalf = Math.max(1, Math.floor(state.yarns.length / 2));
-    const localPhase =
-      section.z < yarn.track.zMin
-        ? interleavedCarrierPhase(yarn.globalIndex, carrierTotalHalf)
-        : interleavedCarrierPhase(yarn.localIndex, localDenom);
-    const angle = localPhase * Math.PI * 2 + yarn.direction * spin;
-    const ringRadius = section.avgRadius + MACHINE.carrierBranchClearanceMm;
-    const carrierPoint = new THREE.Vector3(
-      section.center.x + Math.cos(angle) * ringRadius,
-      section.center.y + Math.sin(angle) * ringRadius,
-      planeZ,
-    );
+    const carrierPoint = plannedFreeCarrierPoint(yarn, section, maxIndex, planeZ);
     frontZ = Math.max(frontZ, section.z);
-    frames.push({ i, carrierPoint, contactPoint: yarn.points[maxIndex] });
+    frames.push({ carrierIndex, carrierPoint, targetPoint: carrierPoint.clone(), contactPoint: yarn.points[maxIndex] });
+    carrierIndex += 1;
   }
 
+  relaxFreeCarrierFrames(frames);
   const modelOffsetZ = planeZ - frontZ;
   setModelFeedOffset(modelOffsetZ);
 
   for (const frame of frames) {
     const contactPoint = toMachinePoint(frame.contactPoint, modelOffsetZ);
-    state.carriers[frame.i].position.copy(frame.carrierPoint);
-    updateSpanGeometry(state.freeSpans[frame.i], frame.carrierPoint, contactPoint);
+    state.carriers[frame.carrierIndex].position.copy(frame.carrierPoint);
+    updateSpanGeometry(state.freeSpans[frame.carrierIndex], frame.carrierPoint, contactPoint);
   }
 
   updateCarrierCollisionWarningThrottled();
   els.frontReadout.textContent = `${frontZ.toFixed(1)} mm`;
   els.timelineOut.value = `${Math.round(state.progress * 100)}%`;
+}
+
+function plannedFreeCarrierPoint(yarn, section, index, planeZ) {
+  const contact = yarn.points[index] ?? yarn.points[yarn.points.length - 1];
+  if (yarn.plannerRoute) {
+    return plannedRoutedCarrierPoint(yarn, section, index, contact, planeZ);
+  }
+  const radial = new THREE.Vector2(contact.x - section.center.x, contact.y - section.center.y);
+  const outward = radial.lengthSq() > 1e-6 ? radial.normalize() : new THREE.Vector2(1, 0);
+  const clearance = MACHINE.carrierBranchClearanceMm + MACHINE.spoolDiameterMm * 0.5;
+  return new THREE.Vector3(contact.x + outward.x * clearance, contact.y + outward.y * clearance, planeZ);
+}
+
+function plannedRoutedCarrierPoint(yarn, section, index, contact, planeZ) {
+  const outward = carrierOutwardVector(contact, section);
+  const tangent = carrierPathTangent(yarn, index, outward);
+  const lane = freeCarrierLaneOffset(yarn);
+  const clearance = MACHINE.carrierBranchClearanceMm + MACHINE.spoolDiameterMm * 1.35;
+  return new THREE.Vector3(
+    contact.x + outward.x * clearance + tangent.x * lane,
+    contact.y + outward.y * clearance + tangent.y * lane,
+    planeZ,
+  );
+}
+
+function carrierOutwardVector(contact, section) {
+  const center = section?.center ?? new THREE.Vector2(contact.x, contact.y);
+  const outward = new THREE.Vector2(contact.x - center.x, contact.y - center.y);
+  if (outward.lengthSq() > 1e-6) return outward.normalize();
+  return new THREE.Vector2(1, 0);
+}
+
+function carrierPathTangent(yarn, index, fallbackOutward) {
+  const prev = yarn.points[Math.max(0, index - 2)] ?? yarn.points[index];
+  const next = yarn.points[Math.min(yarn.points.length - 1, index + 2)] ?? yarn.points[index];
+  const tangent = new THREE.Vector2((next?.x ?? 0) - (prev?.x ?? 0), (next?.y ?? 0) - (prev?.y ?? 0));
+  if (tangent.lengthSq() > 1e-6) return tangent.normalize();
+  return new THREE.Vector2(-fallbackOutward.y, fallbackOutward.x);
+}
+
+function freeCarrierLaneOffset(yarn) {
+  const branchYarns = state.yarns
+    .filter((item) => !item.nodeLock && (item.branchId ?? item.track?.id) === (yarn.branchId ?? yarn.track?.id))
+    .sort((a, b) => (a.carrierDisplayIndex ?? a.globalIndex ?? 0) - (b.carrierDisplayIndex ?? b.globalIndex ?? 0));
+  const index = Math.max(0, branchYarns.indexOf(yarn));
+  const centered = index - (branchYarns.length - 1) / 2;
+  const laneSign = yarn.direction || 1;
+  return centered * MACHINE.spoolDiameterMm * 0.42 + laneSign * MACHINE.spoolDiameterMm * 0.65;
+}
+
+function relaxFreeCarrierFrames(frames) {
+  if (frames.length < 2) return frames;
+  const minimum = MACHINE.spoolDiameterMm * 1.18;
+  const minSq = minimum * minimum;
+  for (let iteration = 0; iteration < 34; iteration += 1) {
+    for (const frame of frames) {
+      if (!frame.targetPoint) continue;
+      frame.carrierPoint.x = THREE.MathUtils.lerp(frame.carrierPoint.x, frame.targetPoint.x, MACHINE.freeCarrierTargetTether);
+      frame.carrierPoint.y = THREE.MathUtils.lerp(frame.carrierPoint.y, frame.targetPoint.y, MACHINE.freeCarrierTargetTether);
+      frame.carrierPoint.z = frame.targetPoint.z;
+    }
+    separateCarrierFrames(frames, minimum, minSq);
+  }
+  for (let iteration = 0; iteration < 10; iteration += 1) {
+    separateCarrierFrames(frames, minimum, minSq);
+  }
+  return frames;
+}
+
+function separateCarrierFrames(frames, minimum, minSq) {
+  for (let i = 0; i < frames.length; i += 1) {
+    for (let j = i + 1; j < frames.length; j += 1) {
+      const a = frames[i].carrierPoint;
+      const b = frames[j].carrierPoint;
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      let distanceSq = dx * dx + dy * dy;
+      if (distanceSq >= minSq) continue;
+      if (distanceSq < 1e-6) {
+        const angle = (i * 12.9898 + j * 78.233) % (Math.PI * 2);
+        dx = Math.cos(angle);
+        dy = Math.sin(angle);
+        distanceSq = 1;
+      }
+      const distance = Math.sqrt(distanceSq);
+      const push = (minimum - distance) * 0.5;
+      const ux = dx / distance;
+      const uy = dy / distance;
+      a.x -= ux * push;
+      a.y -= uy * push;
+      b.x += ux * push;
+      b.y += uy * push;
+    }
+  }
 }
 
 function carrierPlaneZ() {
@@ -1088,6 +1794,7 @@ function carrierPlaneZ() {
 function setModelFeedOffset(z) {
   if (state.mesh) state.mesh.position.z = z;
   state.depositedGroup.position.z = z;
+  state.plannerDebugGroup.position.z = z;
   state.functionalGroup.position.z = z;
 }
 
@@ -1182,11 +1889,22 @@ function generateBranchProgram(cfg) {
     programType: "ideal-free-2d-carrier-continuous-branch-preview",
     note: "Intermediate program for a free-carrier machine with all carriers constrained to one fixed machine plane. The model feed moves each active braid section to that plane.",
     generatedAt: new Date().toISOString(),
+    positioning: {
+      platform: "digitally configurable braided reinforcement",
+      promise: "continuous structures that branch without losing control",
+      geometryFamily: state.branchTracks.length > 1 ? `Branch-${state.branchTracks.length}` : "Tube",
+      proofPillars: [
+        "continuous-through-branches",
+        "controlled-complexity",
+        "measured-branch-zone-quality",
+        "digital-geometry-to-program-traceability",
+      ],
+    },
     machineAssumption: {
       carrierMotion: "independent-single-2d-plane",
       carrierPlaneZ: Number(carrierPlane.toFixed(3)),
       spoolDiameterMm: MACHINE.spoolDiameterMm,
-      branchStrategy: "continuous-root-to-finger-groups",
+      branchStrategy: "single-run-carrier-density-redistribution-at-branch-splits",
       constrainedByCurrentRingBraiders: false,
     },
     braid: {
@@ -1229,19 +1947,18 @@ function vectorToJson(point) {
 }
 
 function buildBranchProgramTrack(track, cfg) {
+  if (cfg.branchRenderer === "planner" && state.yarns.some((yarn) => yarn.plannerRoute && (yarn.branchId ?? yarn.track?.id) === track.id)) {
+    return buildPlannerBranchProgramTrack(track, cfg);
+  }
+
   const frames = [];
   const carrierCount = state.branchCarrierPlan.get(track.id) ?? 0;
-  const half = Math.max(1, carrierCount / 2);
-  const globalOffset = state.branchCarrierOffsets.get(track.id) ?? 0;
-  const globalHalf = Math.max(
-    1,
-    Math.floor([...state.branchCarrierPlan.values()].reduce((sum, count) => sum + count, 0) / 2),
-  );
   const tanAngle = Math.tan(THREE.MathUtils.degToRad(cfg.braidAngleDeg));
   const pathSections = buildContinuousBranchSections(track);
   const avgRadius = pathSections.reduce((sum, section) => sum + section.avgRadius, 0) / pathSections.length;
   const rpm = carrierRpm(cfg, avgRadius);
   const planeZ = carrierPlaneZ();
+  const assignments = state.branchCarrierAssignments.get(track.id) ?? [];
   let aDeg = 0;
 
   for (let i = 0; i < pathSections.length; i += 1) {
@@ -1254,18 +1971,20 @@ function buildBranchProgramTrack(track, cfg) {
     }
 
     const carriers = [];
-    for (let c = 0; c < carrierCount; c += 1) {
-      const direction = c < half ? 1 : -1;
+    for (const assignment of assignments) {
       const activeRegion = section.z < track.zMin ? "root" : "branch";
       const localPhase =
-        activeRegion === "root" ? interleavedCarrierPhase(globalOffset + c, globalHalf) : interleavedCarrierPhase(c, half);
-      const angle = localPhase * Math.PI * 2 + direction * THREE.MathUtils.degToRad(aDeg);
+        activeRegion === "root"
+          ? assignment.rootPhase
+          : circularLerp(assignment.rootPhase, assignment.branchPhase, section.branchMix ?? branchTransitionMix(track, section));
+      const angle = localPhase * Math.PI * 2 + assignment.direction * THREE.MathUtils.degToRad(aDeg);
       const carrierRadius = section.avgRadius + MACHINE.carrierBranchClearanceMm;
       carriers.push({
-        id: `${track.id}-C${String(c + 1).padStart(2, "0")}`,
+        id: `${track.id}-C${String(assignment.localIndex + 1).padStart(2, "0")}`,
         branchId: track.id,
+        globalCarrier: assignment.globalIndex + 1,
         activeRegion,
-        direction: direction === 1 ? "cw" : "ccw",
+        direction: assignment.direction === 1 ? "cw" : "ccw",
         position: {
           x: Number((section.center.x + Math.cos(angle) * carrierRadius).toFixed(3)),
           y: Number((section.center.y + Math.sin(angle) * carrierRadius).toFixed(3)),
@@ -1294,8 +2013,75 @@ function buildBranchProgramTrack(track, cfg) {
     carrierCount,
     zRange: [Number(pathSections[0].z.toFixed(3)), Number(pathSections[pathSections.length - 1].z.toFixed(3))],
     branchZRange: [Number(track.zMin.toFixed(3)), Number(track.zMax.toFixed(3))],
-    averagePerimeterMm: Number(track.avgPerimeter.toFixed(3)),
+    averagePerimeterMm: Number(branchCarrierPerimeter(track).toFixed(3)),
     equivalentLocalRotationRpm: Number(rpm.toFixed(3)),
+    frames,
+  };
+}
+
+function buildPlannerBranchProgramTrack(track, cfg) {
+  const planeZ = carrierPlaneZ();
+  const speedMmSec = Math.max(cfg.takeupSpeedMmMin / 60, 1);
+  const yarns = state.yarns
+    .filter((yarn) => yarn.plannerRoute && (yarn.branchId ?? yarn.track?.id) === track.id)
+    .sort((a, b) => (a.carrierDisplayIndex ?? a.globalIndex ?? 0) - (b.carrierDisplayIndex ?? b.globalIndex ?? 0));
+  const frameCount = Math.max(...yarns.map((yarn) => yarn.points.length), 0);
+  const startZ = Math.min(...yarns.map((yarn) => yarn.points[0]?.z ?? track.zMin));
+  const frames = [];
+
+  for (let i = 0; i < frameCount; i += 1) {
+    const carrierFrames = [];
+    let frontZ = startZ;
+    for (let yarnIndex = 0; yarnIndex < yarns.length; yarnIndex += 1) {
+      const yarn = yarns[yarnIndex];
+      const pointIndex = Math.min(i, yarn.points.length - 1);
+      const contact = yarn.points[pointIndex];
+      if (!contact) continue;
+      const section = yarn.pathSections?.[pointIndex] ?? sectionFromPlannerPoint(contact, track);
+      const carrierPoint = plannedFreeCarrierPoint(yarn, section, pointIndex, planeZ);
+      frontZ = Math.max(frontZ, contact.z);
+      carrierFrames.push({
+        yarn,
+        yarnIndex,
+        pointIndex,
+        contact,
+        carrierPoint,
+        targetPoint: carrierPoint.clone(),
+      });
+    }
+
+    relaxFreeCarrierFrames(carrierFrames);
+    const carriers = carrierFrames.map((frame) => ({
+      id: frame.yarn.yarnId ?? `${track.id}-C${String(frame.yarnIndex + 1).padStart(2, "0")}`,
+      branchId: track.id,
+      globalCarrier: (frame.yarn.globalIndex ?? frame.yarnIndex) + 1,
+      activeRegion: frame.contact.z < track.zMin ? "root" : "branch",
+      direction: frame.yarn.direction === 1 ? "cw" : "ccw",
+      contact: vectorToJson(frame.contact),
+      position: vectorToJson(frame.carrierPoint),
+    }));
+
+    frames.push({
+      timeSec: Number(((frontZ - startZ) / speedMmSec).toFixed(3)),
+      takeup: {
+        z: Number(frontZ.toFixed(3)),
+        feedRateMmMin: cfg.takeupSpeedMmMin,
+        modelOffsetToCarrierPlaneZ: Number((planeZ - frontZ).toFixed(3)),
+      },
+      carrierLayout: "free-plane-contact-target-relaxed",
+      spoolClearance: carrierClearanceReportFromProgram(carriers, MACHINE.spoolDiameterMm),
+      carriers,
+    });
+  }
+
+  return {
+    id: track.id,
+    label: track.label,
+    carrierCount: yarns.length,
+    zRange: [Number(startZ.toFixed(3)), Number((Math.max(...yarns.map((yarn) => yarn.points[yarn.points.length - 1]?.z ?? track.zMax))).toFixed(3))],
+    branchZRange: [Number(track.zMin.toFixed(3)), Number(track.zMax.toFixed(3))],
+    averagePerimeterMm: Number(branchCarrierPerimeter(track).toFixed(3)),
+    carrierPlanner: "contact-target plus same-plane spacing relaxation",
     frames,
   };
 }
@@ -1336,33 +2122,6 @@ function createSampleMandrel() {
   return geometry.toNonIndexed();
 }
 
-function createBranchSample() {
-  const palm = new THREE.CylinderGeometry(24, 30, 82, 72, 10, false).rotateX(Math.PI / 2);
-  palm.translate(0, 0, 41);
-
-  const geometries = [palm.toNonIndexed()];
-  const fingerXs = [-25, -12, 0, 12, 25];
-  for (let i = 0; i < fingerXs.length; i += 1) {
-    const radius = i === 0 || i === 4 ? 5.5 : 6.5;
-    const length = i === 2 ? 78 : 66;
-    const finger = new THREE.CylinderGeometry(radius, radius + 1.2, length, 32, 8, false).rotateX(Math.PI / 2);
-    finger.translate(fingerXs[i], i === 0 ? -6 : 0, 82 + length / 2);
-    geometries.push(finger.toNonIndexed());
-  }
-  return combineGeometries(geometries);
-}
-
-function combineGeometries(geometries) {
-  const positions = [];
-  for (const geometry of geometries) {
-    const pos = geometry.attributes.position.array;
-    positions.push(...pos);
-  }
-  const combined = new THREE.BufferGeometry();
-  combined.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  return combined;
-}
-
 function animate(time) {
   requestAnimationFrame(animate);
   if (state.playing) {
@@ -1381,40 +2140,100 @@ function animate(time) {
 els.stlInput.addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   if (!file) return;
-  const buffer = await file.arrayBuffer();
-  const geometry = new STLLoader().parse(buffer).toNonIndexed();
-  setMeshGeometry(geometry);
+  setWorkerBusy("Reading STL", 4);
+  try {
+    const buffer = await file.arrayBuffer();
+    const { payload } = await runWorkerTask("prepareStl", { buffer, sectionMode: els.sectionMode.value }, [buffer]);
+    applyPreparedModel(payload);
+    clearWorkerBusy();
+  } catch (error) {
+    showWorkerError(error);
+  }
 });
 
-els.sampleBtn.addEventListener("click", () => setMeshGeometry(createSampleMandrel()));
-els.branchSampleBtn.addEventListener("click", () => setMeshGeometry(createBranchSample()));
+async function loadSampleMandrel() {
+  setWorkerBusy("Preparing sample", 8);
+  try {
+    const geometry = createSampleMandrel();
+    const position = geometry.attributes.position.array.slice();
+    const { payload } = await runWorkerTask("prepareGeometry", { position, sectionMode: els.sectionMode.value }, [position.buffer]);
+    geometry.dispose();
+    applyPreparedModel(payload);
+    clearWorkerBusy();
+  } catch (error) {
+    showWorkerError(error);
+  }
+}
+
+els.sampleBtn.addEventListener("click", loadSampleMandrel);
 els.handSampleBtn.addEventListener("click", async () => {
   els.sectionMode.value = "branches";
-  const geometry = await loadStlFromUrl(handModelUrl);
-  setMeshGeometry(geometry);
+  setWorkerBusy("Loading hand model", 3);
+  try {
+    const buffer = await fetchArrayBufferWithProgress(handModelUrl, "Loading hand model");
+    const { payload } = await runWorkerTask("prepareStl", { buffer, sectionMode: els.sectionMode.value }, [buffer]);
+    applyPreparedModel(payload);
+    clearWorkerBusy();
+  } catch (error) {
+    showWorkerError(error);
+  }
 });
 
-async function loadStlFromUrl(url) {
+async function fetchArrayBufferWithProgress(url, label) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`Could not load STL: ${response.status}`);
-  const buffer = await response.arrayBuffer();
-  return new STLLoader().parse(buffer).toNonIndexed();
+  const total = Number(response.headers.get("content-length")) || 0;
+  if (!response.body || total === 0) return response.arrayBuffer();
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let received = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    setTaskProgress(label, Math.min(35, 4 + (received / total) * 31));
+  }
+
+  const out = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out.buffer;
 }
 
 for (const input of [els.carrierCount, els.braidAngle, els.yarnWidth, els.takeupSpeed]) {
-  input.addEventListener("input", regenerate);
+  input.addEventListener("input", () => {
+    updateOutputs();
+    scheduleRegenerate();
+  });
 }
 
-els.pattern.addEventListener("change", regenerate);
+els.pattern.addEventListener("change", () => scheduleRegenerate(0));
+els.branchRenderer.addEventListener("change", () => scheduleRegenerate(0));
 
 for (const input of [els.tendonToggle, els.reinforcementToggle, els.sensorToggle]) {
-  input.addEventListener("change", regenerate);
+  input.addEventListener("change", () => scheduleRegenerate(0));
 }
 
-els.sectionMode.addEventListener("change", () => {
+els.sectionMode.addEventListener("change", async () => {
   if (!state.geometry) return;
-  state.sections = sliceGeometry(state.geometry, sectionSampleCount(state.geometry), els.sectionMode.value);
-  regenerate();
+  setWorkerBusy("Slicing sections", 10);
+  try {
+    const { payload } = await runWorkerTask("reslice", { sectionMode: els.sectionMode.value });
+    state.sections = reviveSections(payload.sections);
+    state.branchTracks = reviveBranchTracks(payload.branchTracks);
+    state.sliceInfo = payload.sliceInfo;
+    state.branchPlannerPlan = null;
+    state.branchPlannerKey = "";
+    clearWorkerBusy();
+    scheduleRegenerate(0);
+  } catch (error) {
+    showWorkerError(error);
+  }
 });
 
 for (const input of [els.meshToggle, els.freeToggle, els.pathToggle]) {
@@ -1443,5 +2262,5 @@ els.gcodeBtn.addEventListener("click", () => {
 });
 
 updateOutputs();
-setMeshGeometry(createSampleMandrel());
+loadSampleMandrel();
 requestAnimationFrame(animate);

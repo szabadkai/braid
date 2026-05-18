@@ -9,9 +9,9 @@
     <main class="app-shell">
       <aside class="panel">
         <div class="brand">
-          <span class="eyebrow">Free-carrier braiding lab</span>
+          <span class="eyebrow">Digital branching braid platform</span>
           <h1>Braid Slicer</h1>
-          <p>Slice an STL, preview braid coverage, and inspect the machine assumptions behind a branch-capable carrier path.</p>
+          <p>Plan continuous reinforcement systems that stay coherent as the geometry branches, then inspect the machine assumptions behind each carrier path.</p>
         </div>
 
         <section class="control-group">
@@ -23,7 +23,6 @@
           </label>
           <div class="button-grid">
             <button id="sampleBtn" type="button">Sample mandrel</button>
-            <button id="branchSampleBtn" type="button">Branch test</button>
             <button id="handSampleBtn" type="button">Hand model</button>
           </div>
           <label>
@@ -34,9 +33,22 @@
               <option value="branches">Continuous arm to branches</option>
             </select>
           </label>
+          <label>
+            Branch renderer
+            <select id="branchRenderer">
+              <option value="planner">Planner routed</option>
+              <option value="legacy">Legacy comparison</option>
+            </select>
+          </label>
           <div class="machine-assumption">
             <strong>Machine assumption</strong>
             <span>All carriers stay on one machine plane; the part feed brings each active braid contour to that plane.</span>
+          </div>
+          <div class="strategy-grid" aria-label="Branching strategy pillars">
+            <span><strong>Continuity</strong>Through junctions</span>
+            <span><strong>Control</strong>Angle and carriers</span>
+            <span><strong>Quality</strong>Branch-zone metrics</span>
+            <span><strong>Trace</strong>CAD to program</span>
           </div>
           <div class="stat-grid">
             <span>Sections</span><strong id="sectionCount">0</strong>
@@ -46,6 +58,13 @@
             <span>Radius</span><strong id="avgRadius">0 mm</strong>
           </div>
           <div id="branchSummary" class="branch-summary"></div>
+          <div id="taskProgress" class="task-progress" hidden>
+            <div class="task-progress__meta">
+              <span id="taskProgressLabel">Working</span>
+              <output id="taskProgressValue">0%</output>
+            </div>
+            <progress id="taskProgressBar" value="0" max="100"></progress>
+          </div>
         </section>
 
         <section class="control-group">
@@ -60,8 +79,8 @@
           </label>
           <label>
             Carriers
-            <input id="carrierCount" type="range" min="8" max="200" value="48" step="2" />
-            <output id="carrierCountOut">48</output>
+            <input id="carrierCount" type="range" min="8" max="240" value="120" step="2" />
+            <output id="carrierCountOut">120</output>
           </label>
           <label>
             Braid angle
@@ -128,6 +147,8 @@
         <div class="viewport-legend" aria-label="Viewport legend">
           <span><i class="swatch swatch-cw"></i>Clockwise yarns</span>
           <span><i class="swatch swatch-ccw"></i>Counter yarns</span>
+          <span><i class="swatch swatch-planner-cw"></i>Planner CW route</span>
+          <span><i class="swatch swatch-planner-ccw"></i>Planner CCW route</span>
           <span><i class="swatch swatch-span"></i>Pull spans</span>
         </div>
         <div id="warnings" class="warnings"></div>
